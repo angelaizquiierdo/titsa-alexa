@@ -25,7 +25,8 @@ jobs:
           python-version: "3.12"
 
       - name: Descargar GTFS de TITSA
-        run: curl -fsSL --retry 3 -o Google_transit.zip https://www.titsa.com/Google_transit.zip
+        run: curl -fsSL --retry 3 --cacert cadena.pem -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36" -o Google_transit.zip https://www.titsa.com/Google_transit.zip
+
 
       - name: Convertir a JSON por parada
         run: python preprocesado/gtfs_a_json.py Google_transit.zip publico skill-package/interactionModels/custom/es-ES.json
