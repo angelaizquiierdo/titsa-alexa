@@ -23,6 +23,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Diagnóstico de conexión
+        continue-on-error: true
+        run: |
+          echo "== Google =="
+          curl -sS -o /dev/null -w "%{http_code}\n" --max-time 20 https://www.google.com
+          echo "== TITSA =="
+          curl -sS -o /dev/null -w "%{http_code}\n" --max-time 20 https://www.titsa.com/
+          
       - name: Descargar GTFS de TITSA
         run: |
           # 1) Descargar el certificado intermedio que TITSA no envía
