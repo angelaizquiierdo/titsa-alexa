@@ -1,0 +1,124 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName": "horario de guaguas",
+      "intents": [
+        {
+          "name": "ProximasGuaguasIntent",
+          "slots": [
+            { "name": "parada", "type": "AMAZON.NUMBER" },
+            { "name": "nombre", "type": "LISTA_PARADAS" },
+            { "name": "linea", "type": "AMAZON.NUMBER" }
+          ],
+          "samples": [
+            "cuándo pasa la guagua por la parada {parada}",
+            "cuándo pasa la guagua en la parada {parada}",
+            "cuándo viene la guagua a la parada {parada}",
+            "qué guaguas pasan por la parada {parada}",
+            "qué guaguas vienen a la parada {parada}",
+            "próximas guaguas en la parada {parada}",
+            "próximas guaguas de la parada {parada}",
+            "horario de la parada {parada}",
+            "la parada {parada}",
+            "parada {parada}",
+            "parada número {parada}",
+            "{parada}",
+            "cuándo pasa la {linea} por la parada {parada}",
+            "cuándo pasa la línea {linea} por la parada {parada}",
+            "cuándo viene la {linea} a la parada {parada}",
+            "a qué hora pasa la {linea} por la parada {parada}",
+            "cuándo pasa la guagua por {nombre}",
+            "cuándo pasa la guagua en {nombre}",
+            "cuándo viene la guagua a {nombre}",
+            "qué guaguas pasan por {nombre}",
+            "próximas guaguas en {nombre}",
+            "próximas guaguas de {nombre}",
+            "horario de {nombre}",
+            "la parada de {nombre}",
+            "la parada {nombre}",
+            "parada {nombre}",
+            "{nombre}",
+            "cuándo pasa la {linea} por {nombre}",
+            "cuándo pasa la línea {linea} por {nombre}",
+            "a qué hora pasa la {linea} por {nombre}",
+            "próximas guaguas",
+            "cuándo pasa la guagua",
+            "qué guaguas vienen",
+            "cuándo pasa la {linea}",
+            "cuándo pasa la línea {linea}"
+          ]
+        },
+        {
+          "name": "GuardarParadaIntent",
+          "slots": [
+            { "name": "parada", "type": "AMAZON.NUMBER" },
+            { "name": "nombre", "type": "LISTA_PARADAS" }
+          ],
+          "samples": [
+            "guarda la parada {parada}",
+            "guardar la parada {parada}",
+            "mi parada es la {parada}",
+            "mi parada es la número {parada}",
+            "cambia mi parada a la {parada}",
+            "guarda la parada de {nombre}",
+            "guarda la parada {nombre}",
+            "mi parada es {nombre}",
+            "mi parada es la de {nombre}",
+            "cambia mi parada a {nombre}",
+            "guardar parada"
+          ]
+        },
+        {
+          "name": "ElegirOpcionIntent",
+          "slots": [
+            { "name": "opcion", "type": "OPCION_PARADA" },
+            { "name": "numero", "type": "AMAZON.NUMBER" }
+          ],
+          "samples": [
+            "{opcion}",
+            "la {opcion}",
+            "la {opcion} opción",
+            "opción {opcion}",
+            "la opción {opcion}",
+            "quiero la {opcion}",
+            "opción número {numero}",
+            "la opción número {numero}",
+            "la número {numero}"
+          ]
+        },
+        { "name": "AMAZON.YesIntent", "samples": [] },
+        { "name": "AMAZON.NoIntent", "samples": [] },
+        { "name": "AMAZON.HelpIntent", "samples": [] },
+        { "name": "AMAZON.CancelIntent", "samples": [] },
+        { "name": "AMAZON.StopIntent", "samples": [] },
+        { "name": "AMAZON.NavigateHomeIntent", "samples": [] },
+        { "name": "AMAZON.FallbackIntent", "samples": [] }
+      ],
+      "types": [
+        {
+          "name": "LISTA_PARADAS",
+          "values": [
+            { "name": { "value": "Intercambiador Santa Cruz" } },
+            { "name": { "value": "Intercambiador La Laguna" } },
+            { "name": { "value": "Avenida Trinidad" } },
+            { "name": { "value": "La Paz" } },
+            { "name": { "value": "Hospital Universitario" } },
+            { "name": { "value": "Puerto de la Cruz" } }
+          ]
+        },
+        {
+          "name": "OPCION_PARADA",
+          "values": [
+            { "id": "1", "name": { "value": "primera", "synonyms": ["primero", "uno", "1"] } },
+            { "id": "2", "name": { "value": "segunda", "synonyms": ["segundo", "dos", "2"] } },
+            { "id": "3", "name": { "value": "tercera", "synonyms": ["tercero", "tres", "3"] } },
+            { "id": "4", "name": { "value": "cuarta", "synonyms": ["cuarto", "cuatro", "4"] } },
+            { "id": "5", "name": { "value": "quinta", "synonyms": ["quinto", "cinco", "5"] } },
+            { "id": "T", "name": { "value": "con te", "synonyms": ["la de la te", "la te", "te", "la que tiene te", "la de te", "con la te"] } },
+            { "id": "SIN_T", "name": { "value": "sin te", "synonyms": ["la que no tiene te", "la de sin te", "sin la te", "la normal"] } }
+          ]
+        }
+      ]
+    }
+  }
+}

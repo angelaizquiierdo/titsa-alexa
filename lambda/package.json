@@ -1,0 +1,13 @@
+{
+  "name": "horario-guaguas-titsa",
+  "version": "1.0.0",
+  "description": "Skill de Alexa con las próximas guaguas de TITSA en una parada",
+  "main": "index.js",
+  "license": "MIT",
+  "dependencies": {
+    "ask-sdk-core": "^2.14.0",
+    "ask-sdk-model": "^1.86.0",
+    "ask-sdk-s3-persistence-adapter": "^2.14.0",
+    "aws-sdk": "^2.1692.0"
+  }
+}
