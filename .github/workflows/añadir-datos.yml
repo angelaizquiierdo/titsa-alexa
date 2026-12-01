@@ -1,0 +1,77 @@
+name: Actualizar Titsa
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # todos los días a las 03:17 UTC
+  workflow_dispatch:        # botón "Run workflow" para lanzarlo a mano
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  generar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Descargar GTFS de TITSA
+        run: |
+          set -u
+          UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+
+          # El servidor de TITSA no envía el certificado intermedio de Sectigo:
+          # lo descargamos y lo añadimos al almacén de CA del sistema.
+          curl -fsSL --max-time 30 -o sectigo.crt http://crt.sectigo.com/SectigoPublicServerAuthenticationCAOVR36.crt
+          openssl x509 -inform DER -in sectigo.crt -out sectigo.pem
+          cat /etc/ssl/certs/ca-certificates.crt sectigo.pem > cadena.pem
+
+          valido() { unzip -tq "$1" >/dev/null 2>&1 && unzip -l "$1" | grep -q "stops.txt"; }
+
+          # 1) Fuente oficial. TITSA suele bloquear las IPs de GitHub (error 28),
+          #    así que el tiempo de conexión es corto para no esperar más de 2 minutos en cada intento.
+          echo "== Intentando www.titsa.com =="
+          if curl -fsSL --cacert cadena.pem -A "$UA" \
+                --connect-timeout 20 --max-time 300 \
+                --retry 3 --retry-delay 10 --retry-all-errors \
+                -o Google_transit.zip https://www.titsa.com/Google_transit.zip \
+             && valido Google_transit.zip; then
+            echo "Descargado desde TITSA"
+            echo "FUENTE=titsa" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          # 2) Réplica de Mobility Database (feed mdb-787), accesible desde GitHub.
+          #    Puede tener unos días de antigüedad.
+          echo "::warning::TITSA no responde desde GitHub; usando la réplica de Mobility Database"
+          curl -fsSL --max-time 300 --retry 3 --retry-all-errors \
+               -o Google_transit.zip https://files.mobilitydatabase.org/mdb-787/latest.zip
+          valido Google_transit.zip || { echo "::error::El ZIP descargado no es un GTFS válido"; exit 1; }
+          echo "FUENTE=mobilitydatabase" >> "$GITHUB_ENV"
+          unzip -l Google_transit.zip | head -5
+
+      - name: Convertir a JSON por parada
+        run: python preprocesado/gtfs_a_json.py Google_transit.zip publico skill-package/interactionModels/custom/es-ES.json
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: publico
+
+  publicar:
+    needs: generar
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
