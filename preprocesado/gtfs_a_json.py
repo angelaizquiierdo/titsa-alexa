@@ -6,7 +6,16 @@ que la skill de Alexa puede descargar en milisegundos.
 Salida (en la carpeta indicada):
   calendario.json          -> {"20261201": [0, 3, 7], ...}  servicios activos por fecha
   paradas/<stop_id>.json   -> {"id": "1234", "nombre": "...",
-                               "salidas": [[segundos, "linea", "destino", servicio], ...]}
+                               "salidas":  [[segundos, "linea", "destino", servicio,
+                                             viaje, posicion, total_paradas,
+                                             segundos_desde_inicio, segundos_hasta_fin, "origen"], ...],
+                               "llegadas": [[segundos, viaje, posicion], ...]}
+                              salidas:  viajes en los que se puede subir en esta parada.
+                              llegadas: viajes que terminan aquí o en los que no se puede subir
+                                        (sirven para calcular el tiempo entre dos paradas).
+                              viaje: número de viaje, el mismo en todas las paradas de ese viaje.
+                              posicion: orden de la parada en el recorrido (1 = primera).
+  lineas.json              -> {"15": "SANTA CRUZ - LA LAGUNA", ...} nombre completo de cada línea
   info.json                -> fecha de generación y rango de validez del feed
 
   indice_paradas.json      -> [["1234", "Avenida Trinidad"], ...] para buscar por nombre
@@ -15,6 +24,7 @@ Salida (en la carpeta indicada):
 Uso:
   python gtfs_a_json.py Google_transit.zip salida/ [modelo_base_es-ES.json]
 """
+import bisect
 import csv
 import io
 import json
@@ -37,6 +47,34 @@ def leer_csv(zf, nombre):
     # Quita espacios de los nombres de columna (algunos feeds los traen)
     lector.fieldnames = [c.strip() for c in lector.fieldnames]
     return lector
+
+
+# Abreviaturas que TITSA usa en nombres de parada y destinos, y su forma completa.
+# Solo se incluyen las de significado seguro. Las dudosas se dejan como están
+# (por ejemplo "EMP.", "CIP.", "C.", "I.", o iniciales como "H.").
+ABREVIATURAS = {
+    "STA": "SANTA",
+    "FCO": "FRANCISCO",
+    "GLEZ": "GONZÁLEZ",
+    "HDEZ": "HERNÁNDEZ",
+    "HOSP": "HOSPITAL",
+    "URB": "URBANIZACIÓN",
+    "DR": "DOCTOR",
+}
+_RE_SIGLAS = re.compile(r"\b(?:[A-Za-z]\.){2,}")  # "I.E.S." -> "IES"
+_RE_PUNTO_PEGADO = re.compile(r"\.(?=[^\s.])")  # "STA.CRUZ" -> "STA. CRUZ"
+_RE_ABREVIATURA = re.compile(r"\b(" + "|".join(ABREVIATURAS) + r")\b\.?", re.IGNORECASE)
+
+
+def expandir_abreviaturas(nombre):
+    """'INTERCAMBIADOR STA.CRUZ' -> 'INTERCAMBIADOR SANTA CRUZ'; 'I.E.S. ADEJE' -> 'IES ADEJE'.
+
+    Así Alexa lo lee bien, lo reconoce cuando lo dices y el buscador lo encuentra.
+    """
+    n = _RE_SIGLAS.sub(lambda m: m.group(0).replace(".", ""), nombre or "")
+    n = _RE_PUNTO_PEGADO.sub(". ", n)
+    n = _RE_ABREVIATURA.sub(lambda m: ABREVIATURAS[m.group(1).upper()], n)
+    return re.sub(r"\s+", " ", n).strip()
 
 
 def hora_a_segundos(h):
@@ -122,15 +160,19 @@ def main(ruta_zip, carpeta_salida, modelo_base=None):
     paradas = {}
     for fila in leer_csv(zf, "stops.txt"):
         paradas[fila["stop_id"].strip()] = {
-            "nombre": fila.get("stop_name", "").strip(),
+            "nombre": expandir_abreviaturas(fila.get("stop_name", "")),
             "codigo": (fila.get("stop_code") or "").strip(),
         }
 
     # Líneas
     lineas = {}
+    nombres_largos = {}  # número de línea -> nombre completo (el primero que aparezca)
     for fila in leer_csv(zf, "routes.txt"):
         corto = (fila.get("route_short_name") or "").strip()
-        lineas[fila["route_id"].strip()] = corto or (fila.get("route_long_name") or "").strip()
+        largo = expandir_abreviaturas(fila.get("route_long_name") or "")
+        lineas[fila["route_id"].strip()] = corto or largo
+        if corto and largo:
+            nombres_largos.setdefault(corto.lstrip("0") or corto, largo)
 
     # Viajes
     indice_servicio = {}
@@ -141,45 +183,60 @@ def main(ruta_zip, carpeta_salida, modelo_base=None):
             indice_servicio[sid] = len(indice_servicio)
         viajes[fila["trip_id"].strip()] = (
             lineas.get(fila["route_id"].strip(), "?"),
-            (fila.get("trip_headsign") or "").strip(),
+            expandir_abreviaturas(fila.get("trip_headsign") or ""),
             indice_servicio[sid],
         )
 
-    # Horarios de paso: una sola lectura; guardamos la última parada de cada viaje
-    # para (a) no anunciar viajes que terminan en esa parada y (b) usarla como destino
-    # cuando el viaje no trae trip_headsign.
+    # Horarios de paso: una sola lectura. De cada viaje se guarda la primera y la última parada
+    # (origen, destino si no hay trip_headsign, y no anunciar viajes que terminan en una parada)
+    # y la lista de stop_sequence, para saber en qué posición del recorrido está cada parada.
     por_parada = defaultdict(list)
-    ultima = {}  # trip_id -> (stop_sequence, stop_id)
+    primera = {}  # trip_id -> (stop_sequence, stop_id, segundos de salida)
+    ultima = {}  # trip_id -> (stop_sequence, stop_id, segundos de llegada)
+    secuencias = defaultdict(list)  # trip_id -> [stop_sequence, ...]
     for fila in leer_csv(zf, "stop_times.txt"):
         tid = fila["trip_id"].strip()
         if tid not in viajes:
             continue
         seq = int(fila["stop_sequence"])
         stop = fila["stop_id"].strip()
-        if tid not in ultima or seq > ultima[tid][0]:
-            ultima[tid] = (seq, stop)
-        if (fila.get("pickup_type") or "0").strip() == "1":
-            continue  # no se puede subir en esta parada
-        seg = hora_a_segundos(fila.get("departure_time") or fila.get("arrival_time"))
-        if seg is None:
+        sale = hora_a_segundos(fila.get("departure_time") or fila.get("arrival_time"))
+        llega = hora_a_segundos(fila.get("arrival_time") or fila.get("departure_time"))
+        if sale is None:
             continue
-        por_parada[stop].append((seg, tid, seq))
+        secuencias[tid].append(seq)
+        if tid not in primera or seq < primera[tid][0]:
+            primera[tid] = (seq, stop, sale)
+        if tid not in ultima or seq > ultima[tid][0]:
+            ultima[tid] = (seq, stop, llega)
+        sin_subida = (fila.get("pickup_type") or "0").strip() == "1"  # no se puede subir aquí
+        por_parada[stop].append((sale, llega, tid, seq, sin_subida))
+
+    numero_viaje = {tid: i for i, tid in enumerate(sorted(secuencias))}
+    for lista in secuencias.values():
+        lista.sort()
 
     total = 0
     for stop_id, filas in por_parada.items():
-        salidas = []
-        for seg, tid, seq in filas:
-            if ultima[tid][0] == seq:
-                continue  # el viaje termina aquí
+        salidas, llegadas = [], []
+        for sale, llega, tid, seq, sin_subida in filas:
+            pos = bisect.bisect_left(secuencias[tid], seq) + 1
+            v = numero_viaje[tid]
+            if sin_subida or ultima[tid][0] == seq:
+                llegadas.append([llega, v, pos])  # el viaje termina aquí o no se puede subir
+                continue
             linea, destino, svc = viajes[tid]
             if not destino:
                 destino = paradas.get(ultima[tid][1], {}).get("nombre", "")
-            salidas.append([seg, linea, destino, svc])
-        if not salidas:
+            origen = paradas.get(primera[tid][1], {}).get("nombre", "")
+            salidas.append([sale, linea, destino, svc, v, pos, len(secuencias[tid]),
+                            sale - primera[tid][2], ultima[tid][2] - sale, origen])
+        if not salidas and not llegadas:
             continue
         salidas.sort()
+        llegadas.sort()
         info = paradas.get(stop_id, {"nombre": "", "codigo": ""})
-        doc = {"id": stop_id, "nombre": info["nombre"], "salidas": salidas}
+        doc = {"id": stop_id, "nombre": info["nombre"], "salidas": salidas, "llegadas": llegadas}
         # Se guarda por stop_id y, si es distinto, también por stop_code
         # (el número que aparece en la marquesina).
         claves = {stop_id}
@@ -203,6 +260,9 @@ def main(ruta_zip, carpeta_salida, modelo_base=None):
 
     if modelo_base:
         generar_modelo(modelo_base, [n for _, n in indice], os.path.join(carpeta_salida, "modelo-es-ES.json"))
+
+    with open(os.path.join(carpeta_salida, "lineas.json"), "w", encoding="utf-8") as f:
+        json.dump(nombres_largos, f, ensure_ascii=False, separators=(",", ":"))
 
     calendario, rango = construir_calendario(zf, indice_servicio)
     with open(os.path.join(carpeta_salida, "calendario.json"), "w", encoding="utf-8") as f:

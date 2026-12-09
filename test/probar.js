@@ -39,10 +39,24 @@ assert.strictEqual(s.length, 1);
 assert.strictEqual(H.formatoHora(s[0].segundos), '0:20');
 
 // La parada final de un viaje no debe anunciar ese viaje
-// (1003 es final de todos los viajes, así que no se genera fichero)
-assert.ok(!fs.existsSync(path.join(dir, 'paradas/1003.json')));
+// (1003 es final de todos los viajes: no tiene salidas, solo llegadas)
+const p1003 = leer('paradas/1003.json');
+assert.strictEqual(p1003.salidas.length, 0);
+assert.strictEqual(p1003.llegadas.length, 6);
 
 // Horario de verano: 1 de julio 10:00 UTC = 11:00 en Canarias
 assert.strictEqual(H.ahoraEnCanarias(new Date('2026-07-01T10:00:00Z')).segundos, 11 * 3600);
+
+// Aviso de caducidad (info.json del GTFS de ejemplo: 2026-11-01 a 2027-01-31)
+const info = leer('info.json');
+const en = (iso) => H.ahoraEnCanarias(new Date(iso));
+assert.strictEqual(H.avisoCaducidad(info, en('2026-12-01T12:00:00Z')), null);
+assert.deepStrictEqual(H.avisoCaducidad(info, en('2027-01-20T12:00:00Z')),
+  { bloquea: false, texto: 'Aviso: los horarios caducan el 31 de enero de 2027.' });
+assert.strictEqual(H.avisoCaducidad(info, en('2027-01-31T22:00:00Z')).bloquea, false); // último día válido
+assert.strictEqual(H.avisoCaducidad(info, en('2027-02-01T00:30:00Z')).bloquea, true); // 00:30 en Canarias
+assert.strictEqual(H.avisoCaducidad(info, en('2026-10-15T12:00:00Z')).bloquea, true);
+assert.strictEqual(H.avisoCaducidad(null, en('2026-12-01T12:00:00Z')).bloquea, true);
+assert.strictEqual(H.fechaHablada('2027-05-30'), '30 de mayo de 2027');
 
 console.log('\nTodas las pruebas OK');
