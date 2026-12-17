@@ -6,6 +6,14 @@
 const PALABRAS_VACIAS = new Set(['la', 'el', 'los', 'las', 'de', 'del', 'en', 'parada', 'calle', 'c', 'y']);
 const MAX_OPCIONES = 5;
 
+// Palabras demasiado comunes para que, por sí solas, una parada cuente como "parecida".
+// Ej.: "avenida trinidad" no debe devolver todas las avenidas solo por "avenida".
+const PALABRAS_GENERICAS = new Set([
+  'avenida', 'carretera', 'camino', 'plaza', 'barranco', 'centro', 'urbanizacion', 'rambla', 'paseo',
+  'cruce', 'estacion', 'intercambiador', 'colegio', 'instituto', 'ies', 'barrio', 'san', 'santa',
+]);
+
+// expresiones regulares para detectar "(T)" al final del nombre de la parada
 const RE_T = /\s*\(\s*T\s*\)\s*$/i;
 
 /** ¿El nombre termina en "(T)"? */
@@ -14,29 +22,66 @@ const tieneT = (nombre) => RE_T.test(nombre || '');
 /** "La Paz (T)" -> "La Paz con T", para que Alexa lo lea con claridad. */
 const nombreHablado = (nombre) => String(nombre || '').replace(RE_T, ' con T');
 
+/**
+ * Normaliza un texto para compararlo con otros: sin "(T)" final, en minúsculas, sin tildes ni signos.
+ *
+ * La "ñ" se convierte en "n" A PROPÓSITO: normalize('NFD') la separa en "n" + tilde y la tilde se borra.
+ * Se aplica igual a lo que dice el usuario y a los nombres de TITSA, así que "Añaza" y "Anaza" coinciden
+ * (Alexa no siempre transcribe la ñ, y TITSA escribe igual "VIÑATIGO" y "VIÑÁTIGO"). Comprobado con las
+ * 133 paradas con ñ del GTFS de 12/2026: ninguna se confunde con otra parada distinta.
+ * @param {*} s texto (lo dicho por el usuario o un nombre de parada)
+ * @returns {string} p. ej. "La Montañeta (T)" -> "la montaneta"
+ */
 function normalizar(s) {
   return String(s || '')
     .replace(RE_T, '')
     .toLowerCase()
-    .normalize('NFD').replace(/[̀-ͯ]/g, '')
-    .replace(/[^a-z0-9ñ ]+/g, ' ')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9 ]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
+// "... con T", "... con la te", "... sin te" al final de lo dicho (ya normalizado).
+const RE_CON_T = /\s+(con|sin)( la)? (t|te)$/;
+
+/**
+ * Separa lo que dice el usuario de su preferencia por la versión "(T)" de la parada.
+ *   "Armeñime con T" -> { texto: "armenime", quiereT: true }
+ *   "La Paz sin te"  -> { texto: "la paz",   quiereT: false }
+ *   "La Te"          -> { texto: "la te",    quiereT: null }  (hay una parada que se llama así)
+ */
+function intencionT(textoDicho) {
+  if (RE_T.test(String(textoDicho || ''))) return { texto: normalizar(textoDicho), quiereT: true };
+  const t = normalizar(textoDicho);
+  const m = t.match(RE_CON_T);
+  if (!m || m.index === 0) return { texto: t, quiereT: null };
+  return { texto: t.slice(0, m.index), quiereT: m[1] === 'con' };
+}
+
 const palabras = (s) => normalizar(s).split(' ').filter((p) => p && !PALABRAS_VACIAS.has(p));
+const esSignificativa = (p) => !PALABRAS_GENERICAS.has(p);
 
 /**
  * Devuelve las paradas que mejor coinciden con lo que ha dicho el usuario.
  *  1) nombre idéntico (ignorando "(T)", tildes y mayúsculas)
  *  2) nombres que contienen todas las palabras dichas
- *  3) nombres con más palabras en común (al menos la mitad)
+ *  3) nombres con más palabras en común (al menos la mitad y alguna que no sea genérica)
+ * Si el usuario dijo "con T" o "sin T", se quedan solo esas (si no queda ninguna, se devuelven todas).
  * Resultado: [{ id, nombre }, ...]
  */
 function buscarPorNombre(indice, texto) {
-  const q = normalizar(texto);
+  const { texto: q, quiereT } = intencionT(texto);
+  const resultados = buscarSinT(indice, q);
+  if (quiereT === null) return resultados;
+  const filtrados = resultados.filter((o) => tieneT(o.nombre) === quiereT);
+  return filtrados.length ? filtrados : resultados;
+}
+
+/** Búsqueda por nombre, sin tener en cuenta "con T" / "sin T". q ya viene normalizado. */
+function buscarSinT(indice, q) {
   if (!q) return [];
-  const qPal = palabras(texto);
+  const qPal = palabras(q);
   const aObj = ([id, nombre]) => ({ id: String(id), nombre });
 
   const exactas = indice.filter(([, n]) => normalizar(n) === q);
@@ -53,8 +98,10 @@ function buscarPorNombre(indice, texto) {
     let mejores = [];
     for (const fila of indice) {
       const p = new Set(palabras(fila[1]));
-      const comunes = qPal.filter((w) => p.has(w)).length;
-      if (comunes > mejor) { mejor = comunes; mejores = [fila]; } else if (comunes === mejor && comunes > 0) mejores.push(fila);
+      const comunes = qPal.filter((w) => p.has(w));
+      if (!comunes.some(esSignificativa)) continue; // solo "avenida", "camino"... no basta
+      const n = comunes.length;
+      if (n > mejor) { mejor = n; mejores = [fila]; } else if (n === mejor) mejores.push(fila);
     }
     if (mejor > 0 && mejor / qPal.length >= 0.5) return mejores.map(aObj);
   }
@@ -98,5 +145,5 @@ function listarOpciones(opciones) {
 }
 
 module.exports = {
-  buscarPorNombre, buscarPorNumero, elegirOpcion, listarOpciones, nombreHablado, tieneT, normalizar, MAX_OPCIONES,
+  buscarPorNombre, buscarPorNumero, elegirOpcion, listarOpciones, nombreHablado, tieneT, normalizar, intencionT, MAX_OPCIONES,
 };

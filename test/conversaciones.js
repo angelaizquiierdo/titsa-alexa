@@ -1,37 +1,42 @@
 'use strict';
 // Simula conversaciones completas con la skill usando los JSON generados en local.
 // Uso: (cd lambda && npm install) && node test/conversaciones.js <carpeta_con_json>
+// <carpeta_con_json> es la salida de preprocesado/gtfs_a_json.py (sin empaquetar).
 const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
+const os = require('os');
+const { execFileSync } = require('child_process');
 
 const dir = process.argv[2];
 const lambdaDir = path.join(__dirname, '..', 'lambda');
 
-// 1) Datos desde disco en vez de GitHub Pages
+// 1) Empaqueta los JSON igual que actualizar_datos.sh y hace que la skill los lea de ahí
+const empaquetado = fs.mkdtempSync(path.join(os.tmpdir(), 'titsa-prueba-'));
+execFileSync('python3', ['-I', path.join(__dirname, '..', 'preprocesado', 'empaquetar.py'),
+  'datos', dir, empaquetado], { stdio: 'inherit' });
+process.env.DATOS_DIR = path.join(empaquetado, 'datos');
+process.on('exit', () => fs.rmSync(empaquetado, { recursive: true, force: true }));
 const H = require(path.join(lambdaDir, 'horarios'));
-const leer = (p) => (fs.existsSync(path.join(dir, p)) ? JSON.parse(fs.readFileSync(path.join(dir, p), 'utf8')) : null);
-H.obtenerParada = async (id) => leer(`paradas/${id}.json`);
-H.obtenerCalendario = async () => leer('calendario.json');
-H.obtenerIndice = async () => leer('indice_paradas.json');
 // Hora fija: martes 1 dic 2026, 11:34 en Canarias
 const ahoraReal = H.ahoraEnCanarias;
 H.ahoraEnCanarias = () => ahoraReal(new Date('2026-12-01T11:34:00Z'));
 
-// 2) Persistencia en memoria en vez de S3
+// 2) Persistencia en memoria en vez de DynamoDB
 const almacen = {};
-const s3Path = require.resolve('ask-sdk-s3-persistence-adapter', { paths: [lambdaDir] });
-require.cache[s3Path] = {
-  id: s3Path, filename: s3Path, loaded: true,
+const favPath = require.resolve(path.join(lambdaDir, 'favoritas'));
+require.cache[favPath] = {
+  id: favPath, filename: favPath, loaded: true,
   exports: {
-    S3PersistenceAdapter: class {
+    DynamoFavoritas: class {
       async getAttributes(env) { return almacen[env.context.System.user.userId] || {}; }
       async saveAttributes(env, a) { almacen[env.context.System.user.userId] = a; }
       async deleteAttributes(env) { delete almacen[env.context.System.user.userId]; }
     },
   },
 };
-process.env.S3_PERSISTENCE_BUCKET = 'prueba';
+process.env.TABLA_FAVORITAS = 'prueba';
+process.env.SKILL_ID = 'a';
 const { handler } = require(path.join(lambdaDir, 'index'));
 
 // 3) Utilidades para construir peticiones
@@ -133,6 +138,86 @@ function conversacion(titulo) { console.log(`\n### ${titulo}`); atributos = {}; 
   assert.match(r, /he guardado la parada 1501, La Paz con T/);
   r = await di('Alexa, abre horario de guaguas', lanzar());
   assert.match(r, /En La Paz con T/);
+
+  conversacion('A) Qué líneas pasan por una parada (con confirmación)');
+  r = await di('qué líneas pasan por la parada 1002', intent('LineasParadaIntent', { parada: '1002' }));
+  assert.match(r, /¿Es la parada 1002, Avenida Trinidad\?/);
+  r = await di('sí', intent('AMAZON.YesIntent'));
+  assert.strictEqual(r, 'Por Avenida Trinidad pasan hoy 2 líneas: la 14 hacia Intercambiador La Laguna y la 15 hacia La Laguna.');
+
+  conversacion('A) Sin decir parada: usa la favorita');
+  r = await di('qué líneas pasan', intent('LineasParadaIntent'));
+  assert.strictEqual(r, 'Por La Paz con T pasa hoy una línea: la 15, hacia Santa Cruz.');
+
+  conversacion('B) Horario de una línea, eligiendo entre paradas parecidas');
+  r = await di('horario de la 15 en La Paz', intent('HorarioLineaIntent', { nombre: 'La Paz', linea: '15' }));
+  assert.match(r, /He encontrado 2 paradas/);
+  r = await di('la primera', intent('ElegirOpcionIntent', { opcion: 'primera' }));
+  assert.strictEqual(r, 'Línea 15, Santa Cruz - La Laguna, en La Paz: hacia La Laguna pasa hoy una vez, a las 11:50. La próxima, a las 11:50.');
+
+  conversacion('B) Horario sin decir la línea');
+  r = await di('horario de la parada 1002', intent('HorarioLineaIntent', { parada: '1002' }));
+  assert.match(r, /Dime también la línea/);
+
+  conversacion('B) Pide la parada y la respuesta "parada 1002" sigue con el horario');
+  r = await di('horario de la 14', intent('HorarioLineaIntent', { linea: '14' }));
+  assert.match(r, /La Paz con T/); // sin parada: favorita
+  r = await di('horario de la 14 en', intent('HorarioLineaIntent', { linea: '14', nombre: 'Rambla de la Luna' }));
+  assert.match(r, /No encuentro ninguna parada que se llame/);
+  r = await di('parada 1002', intent('ProximasGuaguasIntent', { parada: '1002' }));
+  r = await di('sí', intent('AMAZON.YesIntent'));
+  assert.match(r, /^Línea 14, Santa Cruz - La Laguna \(Rápida\), en Avenida Trinidad: .*a las 11:52/);
+
+  conversacion('G, H, J) De dónde viene la próxima 15 y cuánto le queda');
+  await di('de dónde viene la 15 que pasa por la parada 1002', intent('RecorridoLineaIntent', { parada: '1002', linea: '15' }));
+  r = await di('sí', intent('AMAZON.YesIntent'));
+  assert.match(r, /Salió de Intercambiador Santa Cruz a las 11:30 .* esta es su parada 2 de 3\. Desde aquí le queda 1 parada/);
+
+  conversacion('I) Trayecto entre dos paradas por número');
+  r = await di('cuánto tardo de la parada 1001 a la parada 1003',
+    intent('TrayectoIntent', { paradaOrigen: '1001', paradaDestino: '1003' }));
+  assert.match(r, /la mejor opción es la 14 .* llega a las 12:00: unos 15 minutos y 2 paradas/);
+
+  conversacion('I) Trayecto por nombre, con paradas a cada lado de la calle');
+  r = await di('cuánto tardo de Avenida Trinidad a Intercambiador Santa Cruz',
+    intent('TrayectoIntent', { origen: 'Avenida Trinidad', destino: 'Intercambiador Santa Cruz' }));
+  assert.match(r, /^De Avenida Trinidad, parada 1004, a Intercambiador Santa Cruz, parada 1001: la mejor opción es la 15 hacia Santa Cruz/);
+
+  conversacion('I) Sin guagua directa y sin destino');
+  r = await di('cuánto tardo de Hospital Universitario a Intercambiador Santa Cruz',
+    intent('TrayectoIntent', { origen: 'Hospital Universitario', destino: 'Intercambiador Santa Cruz' }));
+  assert.match(r, /No encuentro ninguna guagua directa/);
+  r = await di('cuánto tardo de la parada 1001', intent('TrayectoIntent', { paradaOrigen: '1001' }));
+  assert.match(r, /Dime el origen y el destino/);
+
+  conversacion('Alexa resuelve el nombre y se pierde el "con T": se conserva');
+  const conResolucion = intent('ProximasGuaguasIntent', {});
+  conResolucion.intent.slots.nombre = {
+    name: 'nombre', value: 'la paz con te',
+    resolutions: { resolutionsPerAuthority: [{ authority: 'LISTA_PARADAS', status: { code: 'ER_SUCCESS_MATCH' }, values: [{ value: { name: 'La Paz', id: 'x' } }] }] },
+  };
+  r = await di('la paz con te', conResolucion);
+  assert.match(r, /¿Es la parada 1501, La Paz con T\?/);
+
+  conversacion('Datos caducados: avisa en vez de decir que no hay guaguas');
+  H.ahoraEnCanarias = () => ahoraReal(new Date('2027-03-01T11:34:00Z'));
+  r = await di('cuándo pasa la guagua por la parada 1002', intent('ProximasGuaguasIntent', { parada: '1002' }));
+  r = await di('sí', intent('AMAZON.YesIntent'));
+  assert.match(r, /Los horarios que tengo caducaron el 31 de enero de 2027. Hay que actualizar los datos/);
+  assert.doesNotMatch(r, /No hay guaguas/);
+
+  conversacion('Datos a punto de caducar: responde y añade un aviso');
+  H.ahoraEnCanarias = () => ahoraReal(new Date('2027-01-25T11:34:00Z')); // lunes laborable
+  await di('parada 1002', intent('ProximasGuaguasIntent', { parada: '1002' }));
+  r = await di('sí', intent('AMAZON.YesIntent'));
+  assert.match(r, /^En Avenida Trinidad: .* Aviso: los horarios caducan el 31 de enero de 2027\.$/);
+
+  conversacion('Petición de otra skill: se rechaza');
+  const ajena = sobre(lanzar());
+  ajena.session.application.applicationId = 'otra';
+  ajena.context.System.application.applicationId = 'otra';
+  await assert.rejects(new Promise((ok, ko) => handler(ajena, {}, (e, r) => (e ? ko(e) : ok(r)))));
+  console.log('  rechazada');
 
   console.log('\nTodas las conversaciones OK');
 })().catch((e) => { console.error(e); process.exit(1); });

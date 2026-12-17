@@ -1,15 +1,20 @@
 'use strict';
 const Alexa = require('ask-sdk-core');
-const { S3PersistenceAdapter } = require('ask-sdk-s3-persistence-adapter');
+const { DynamoFavoritas } = require('./favoritas');
 const H = require('./horarios');
 const B = require('./buscador');
+const C = require('./consultas');
 
 /*
  * Estados de la conversación (se guardan en la sesión):
  *   esperando  -> Alexa ha pedido una parada (número o nombre)
  *   confirmar  -> Alexa ha preguntado "¿Es la parada X? Sí o no"
  *   elegir     -> Alexa ha leído varias paradas parecidas (p. ej. con y sin "(T)") y pregunta cuál
- * "accion" indica qué hacer al final: 'consultar' horarios o 'guardar' como favorita.
+ * "accion" indica qué hacer al final con la parada elegida:
+ *   consultar -> próximas guaguas            guardar   -> guardarla como favorita
+ *   lineas    -> qué líneas pasan hoy (A)     horario   -> horario de hoy de una línea (B)
+ *   recorrido -> de dónde viene la próxima guagua, paradas y tiempos (G, H, J)
+ * El trayecto entre dos paradas (I) no usa estos estados: ver TrayectoIntentHandler.
  */
 
 const PIDE_PARADA = 'Dime el número o el nombre de la parada.';
@@ -32,6 +37,18 @@ function slotResuelto(h, nombre, usarId = false) {
     return usarId ? v.id : v.name;
   }
   return s.value;
+}
+
+/**
+ * Nombre de parada dicho por el usuario. Si Alexa lo resolvió a un valor de LISTA_PARADAS
+ * ("Armeñime con T" -> "ARMEÑIME"), se le vuelve a añadir el "con T" / "sin T" que se perdió.
+ */
+function nombreDicho(h, slot = 'nombre') {
+  const resuelto = slotResuelto(h, slot);
+  if (!resuelto) return null;
+  const { quiereT } = B.intencionT(slotCrudo(h, slot));
+  if (quiereT === null || B.intencionT(resuelto).quiereT !== null) return resuelto;
+  return `${resuelto} ${quiereT ? 'con' : 'sin'} T`;
 }
 
 /** Traduce lo dicho ("la segunda", "la de la te", "dos") al id de opción. */
@@ -68,15 +85,35 @@ async function paradaFavorita(h) {
 
 // ---------- acciones finales ----------
 
-async function responderProximas(h, paradaId, linea) {
+/** Texto de la respuesta según lo que se pidió sobre la parada. */
+async function textoSegunAccion(parada, calendario, ahora, linea, accion) {
+  if (accion === 'lineas') return C.fraseLineas(parada, C.lineasDeHoy(parada, calendario, ahora));
+  if (accion === 'horario') {
+    return C.fraseHorario(parada, linea, C.horarioLinea(parada, calendario, ahora, linea), await H.obtenerLineas());
+  }
+  if (accion === 'recorrido') {
+    const [salida] = H.proximasSalidas(parada, calendario, ahora, { linea, maximo: 1 });
+    return C.fraseRecorrido(parada, salida, ahora, linea, await H.obtenerLineas());
+  }
+  const salidas = H.proximasSalidas(parada, calendario, ahora, { linea });
+  return H.frase(parada, salidas, ahora, linea);
+}
+
+async function responderParada(h, paradaId, linea, accion = 'consultar') {
   const [parada, calendario] = await Promise.all([H.obtenerParada(paradaId), H.obtenerCalendario()]);
   if (!parada) {
-    fijarSesion(h, { estado: 'esperando', accion: 'consultar', linea });
+    fijarSesion(h, { estado: 'esperando', accion, linea });
     return preguntar(h, `No encuentro horarios para la parada ${paradaId}. ${REINTENTAR}`, PIDE_PARADA);
   }
   const ahora = H.ahoraEnCanarias();
-  const salidas = H.proximasSalidas(parada, calendario || {}, ahora, { linea });
-  const texto = H.frase(parada, salidas, ahora, linea);
+  const aviso = H.avisoCaducidad(await H.obtenerInfo(), ahora);
+  let texto;
+  if (aviso && aviso.bloquea) {
+    texto = aviso.texto;
+  } else {
+    texto = await textoSegunAccion(parada, calendario || {}, ahora, linea, accion);
+    if (aviso) texto += ` ${aviso.texto}`;
+  }
   return h.responseBuilder.speak(texto)
     .withSimpleCard(`Parada ${paradaId}`, texto)
     .withShouldEndSession(true)
@@ -94,7 +131,7 @@ async function ejecutar(h, parada, accion, linea) {
       .withShouldEndSession(true)
       .getResponse();
   }
-  return responderProximas(h, parada.id, linea);
+  return responderParada(h, parada.id, linea, accion);
 }
 
 // ---------- búsqueda y confirmación ----------
@@ -168,39 +205,114 @@ const LaunchRequestHandler = {
   canHandle: (h) => Alexa.getRequestType(h.requestEnvelope) === 'LaunchRequest',
   async handle(h) {
     const fav = await paradaFavorita(h);
-    if (fav) return responderProximas(h, fav, null);
+    if (fav) return responderParada(h, fav, null);
     fijarSesion(h, { estado: 'esperando', accion: 'consultar' });
     return preguntar(h, `Hola. Te digo las próximas guaguas de TITSA. ${PIDE_PARADA}`, PIDE_PARADA);
   },
 };
 
-const ProximasGuaguasIntentHandler = {
-  canHandle: (h) => esIntent(h, 'ProximasGuaguasIntent'),
+const LINEA_OBLIGATORIA = 'Dime también la línea. Por ejemplo: horario de la 15 en la parada 9181.';
+
+/**
+ * Manejador de las consultas sobre una parada. Todas siguen el mismo diálogo
+ * (buscar la parada, confirmar o elegir) y al final hacen "accion".
+ */
+function consultaDeParada(nombreIntent, accionPropia, { lineaObligatoria = false } = {}) {
+  return {
+    canHandle: (h) => esIntent(h, nombreIntent),
+    async handle(h) {
+      const s = sesion(h);
+      const numero = slotCrudo(h, 'parada');
+      const nombre = nombreDicho(h);
+      const nombreCrudo = slotCrudo(h, 'nombre');
+
+      // Si Alexa estaba preguntando "¿cuál quieres?", la respuesta puede caer aquí ("dos", "la de la te"...)
+      if (s.estado === 'elegir') {
+        const elegida = resolverEleccion(h, [numero, textoAOpcion(nombreCrudo)]);
+        if (elegida) return ejecutar(h, elegida, s.accion, s.linea);
+        if (!numero && !nombre) return repetirOpciones(h);
+      }
+
+      // "parada 1234" a secas cae en ProximasGuaguasIntent: si Alexa había pedido una parada,
+      // se sigue con lo que se estaba haciendo. Los demás intents dicen claramente qué quieren.
+      const accion = (s.estado && nombreIntent === 'ProximasGuaguasIntent') ? s.accion : accionPropia;
+      const linea = slotCrudo(h, 'linea') || s.linea || null;
+      if (lineaObligatoria && accion === accionPropia && !linea) {
+        fijarSesion(h, {});
+        return preguntar(h, LINEA_OBLIGATORIA, LINEA_OBLIGATORIA);
+      }
+
+      if (numero || nombre) return iniciarBusqueda(h, { numero, nombre, accion, linea });
+
+      // Sin parada: usa la favorita (sin confirmar, ya se confirmó al guardarla)
+      if (!s.estado) {
+        const fav = await paradaFavorita(h);
+        if (fav) return responderParada(h, fav, linea, accion);
+      }
+      fijarSesion(h, { estado: 'esperando', accion, linea });
+      return preguntar(h, `¿De qué parada? ${PIDE_PARADA}`, PIDE_PARADA);
+    },
+  };
+}
+
+const ProximasGuaguasIntentHandler = consultaDeParada('ProximasGuaguasIntent', 'consultar');
+const LineasParadaIntentHandler = consultaDeParada('LineasParadaIntent', 'lineas');
+const HorarioLineaIntentHandler = consultaDeParada('HorarioLineaIntent', 'horario', { lineaObligatoria: true });
+const RecorridoLineaIntentHandler = consultaDeParada('RecorridoLineaIntent', 'recorrido');
+
+/** Paradas que encajan con lo dicho (número o nombre), para el trayecto entre dos paradas. */
+async function paradasCandidatas(indice, numero, nombre) {
+  if (numero) {
+    const fila = B.buscarPorNumero(indice, numero);
+    if (fila) return { texto: `la parada ${numero}`, paradas: [fila], noEncontrada: `con el número ${numero}` };
+    const datos = await H.obtenerParada(numero);
+    const paradas = datos ? [{ id: String(numero), nombre: datos.nombre }] : [];
+    return { texto: `la parada ${numero}`, paradas, noEncontrada: `con el número ${numero}` };
+  }
+  if (nombre) return { texto: nombre, paradas: B.buscarPorNombre(indice, nombre), noEncontrada: `que se llame ${nombre}` };
+  return null;
+}
+
+const PIDE_TRAYECTO = 'Dime el origen y el destino. Por ejemplo: cuánto tardo de la parada 9181 a La Paz.';
+
+const TrayectoIntentHandler = {
+  canHandle: (h) => esIntent(h, 'TrayectoIntent'),
   async handle(h) {
-    const s = sesion(h);
-    const numero = slotCrudo(h, 'parada');
-    const nombre = slotResuelto(h, 'nombre');
-    const nombreCrudo = slotCrudo(h, 'nombre');
-
-    // Si Alexa estaba preguntando "¿cuál quieres?", la respuesta puede caer aquí ("dos", "la de la te"...)
-    if (s.estado === 'elegir') {
-      const elegida = resolverEleccion(h, [numero, textoAOpcion(nombreCrudo)]);
-      if (elegida) return ejecutar(h, elegida, s.accion, s.linea);
-      if (!numero && !nombre) return repetirOpciones(h);
+    fijarSesion(h, {});
+    const indice = (await H.obtenerIndice()) || [];
+    const origen = await paradasCandidatas(indice, slotCrudo(h, 'paradaOrigen'), nombreDicho(h, 'origen'));
+    const destino = await paradasCandidatas(indice, slotCrudo(h, 'paradaDestino'), nombreDicho(h, 'destino'));
+    if (!origen || !destino) return preguntar(h, PIDE_TRAYECTO, PIDE_TRAYECTO);
+    for (const x of [origen, destino]) {
+      if (!x.paradas.length) {
+        return preguntar(h, `No encuentro ninguna parada ${H.escaparSSML(x.noEncontrada)}. ${PIDE_TRAYECTO}`, PIDE_TRAYECTO);
+      }
+      if (x.paradas.length > B.MAX_OPCIONES) {
+        return preguntar(h,
+          `Hay ${x.paradas.length} paradas parecidas a ${H.escaparSSML(x.texto)}. Dime un nombre más completo o el número de la parada. ${PIDE_TRAYECTO}`,
+          PIDE_TRAYECTO);
+      }
     }
-
-    const accion = s.estado ? s.accion : 'consultar';
-    const linea = slotCrudo(h, 'linea') || s.linea || null;
-
-    if (numero || nombre) return iniciarBusqueda(h, { numero, nombre, accion, linea });
-
-    // Sin parada: usa la favorita (sin confirmar, ya se confirmó al guardarla)
-    if (!s.estado) {
-      const fav = await paradaFavorita(h);
-      if (fav) return responderProximas(h, fav, linea);
+    // Se prueban todas las paradas con ese nombre (p. ej. una a cada lado de la calle):
+    // solo las del sentido correcto tienen guaguas directas.
+    const cargar = (lista) => Promise.all(lista.map((p) => H.obtenerParada(p.id)))
+      .then((docs) => docs.map((d, i) => d && { ...d, id: lista[i].id }).filter(Boolean));
+    const [docsOrigen, docsDestino, calendario] = await Promise.all([
+      cargar(origen.paradas), cargar(destino.paradas), H.obtenerCalendario(),
+    ]);
+    const ahora = H.ahoraEnCanarias();
+    const aviso = H.avisoCaducidad(await H.obtenerInfo(), ahora);
+    let texto;
+    if (aviso && aviso.bloquea) {
+      texto = aviso.texto;
+    } else {
+      const opciones = C.trayectos(docsOrigen, docsDestino, calendario || {}, ahora);
+      texto = C.fraseTrayecto(origen.texto, destino.texto, opciones, ahora) + (aviso ? ` ${aviso.texto}` : '');
     }
-    fijarSesion(h, { estado: 'esperando', accion, linea });
-    return preguntar(h, `¿De qué parada? ${PIDE_PARADA}`, PIDE_PARADA);
+    return h.responseBuilder.speak(texto)
+      .withSimpleCard('Trayecto', texto)
+      .withShouldEndSession(true)
+      .getResponse();
   },
 };
 
@@ -208,7 +320,7 @@ const GuardarParadaIntentHandler = {
   canHandle: (h) => esIntent(h, 'GuardarParadaIntent'),
   async handle(h) {
     const numero = slotCrudo(h, 'parada');
-    const nombre = slotResuelto(h, 'nombre');
+    const nombre = nombreDicho(h);
     if (numero || nombre) return iniciarBusqueda(h, { numero, nombre, accion: 'guardar', linea: null });
     fijarSesion(h, { estado: 'esperando', accion: 'guardar' });
     return preguntar(h, `¿Qué parada quieres guardar? ${PIDE_PARADA}`, PIDE_PARADA);
@@ -267,7 +379,9 @@ const HelpIntentHandler = {
     return preguntar(h,
       'Puedes decir el número de la parada, que aparece en la marquesina, o su nombre. Por ejemplo: '
       + 'cuándo pasa la guagua por la parada 1234, o cuándo pasa la 15 por La Paz. '
-      + 'También puedes decir: guarda la parada 1234, y luego solo tendrás que abrir la skill. ' + PIDE_PARADA,
+      + 'También: qué líneas pasan por la parada 1234; horario de la 15 en La Paz; '
+      + 'de dónde viene la 15 que pasa por La Paz; o cuánto tardo de la parada 1234 a La Paz. '
+      + 'Y si dices: guarda la parada 1234, luego solo tendrás que abrir la skill. ' + PIDE_PARADA,
       PIDE_PARADA);
   },
 };
@@ -307,6 +421,10 @@ const builder = Alexa.SkillBuilders.custom()
   .addRequestHandlers(
     LaunchRequestHandler,
     ProximasGuaguasIntentHandler,
+    LineasParadaIntentHandler,
+    HorarioLineaIntentHandler,
+    RecorridoLineaIntentHandler,
+    TrayectoIntentHandler,
     GuardarParadaIntentHandler,
     ElegirOpcionIntentHandler,
     SiIntentHandler,
@@ -318,9 +436,14 @@ const builder = Alexa.SkillBuilders.custom()
   )
   .addErrorHandlers(ErrorHandler);
 
-// En las skills "Alexa-hosted" este bucket S3 ya existe y es gratuito.
-if (process.env.S3_PERSISTENCE_BUCKET) {
-  builder.withPersistenceAdapter(new S3PersistenceAdapter({ bucketName: process.env.S3_PERSISTENCE_BUCKET }));
+// Parada favorita en DynamoDB. Sin la variable TABLA_FAVORITAS la skill funciona igual, pero sin favorita.
+if (process.env.TABLA_FAVORITAS) {
+  builder.withPersistenceAdapter(new DynamoFavoritas({ tabla: process.env.TABLA_FAVORITAS }));
+}
+
+// Solo responde a tu skill: rechaza peticiones con otro Skill ID (segunda barrera, además del disparador de Lambda).
+if (process.env.SKILL_ID) {
+  builder.withSkillId(process.env.SKILL_ID);
 }
 
 exports.handler = builder.lambda();
